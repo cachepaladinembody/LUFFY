@@ -1,0 +1,298 @@
+name: Reconcile TODO README
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Compute and show changes without committing
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - name: Reconcile TODO list with main-to-dev code changes
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          python - <<'PY'
+          from __future__ import annotations
+
+          import collections
+          import difflib
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          README = Path('README.md')
+          TITLE = '### 📝 Complete TODO List'
+          ITEM_RE = re.compile(r'^- \[ \] \*\*(?P<path>.*):(?P<line>\d+)\*\* - (?P<desc>.*)$')
+
+          def git(*args: str) -> str:
+              return subprocess.check_output(['git', *args], text=True)
+
+          def code_at(ref: str, path: str) -> str | None:
+              try:
+                  return git('show', f'{ref}:{path}')
+              except subprocess.CalledProcessError:
+                  return None
+
+          def py_files(ref: str) -> list[str]:
+              output = git('ls-tree', '-r', '--name-only', ref)
+              return [p for p in output.splitlines() if p.endswith('.py')]
+
+          def todo_message(line: str) -> str:
+              pos = line.find('TODO')
+              if pos < 0:
+                  return None
+              rest = line[pos + 4:].strip()
+              if rest.startswith(':'):
+                  rest = rest[1:].strip()
+              return rest
+
+          def parse_todos(code: str) -> list[dict]:
+              records = []
+              for number, line in enumerate(code.splitlines(), 1):
+                  message = todo_message(line)
+                  if message is not None:
+                      records.append({'line': number, 'desc': message})
+              return records
+
+          def render(item: dict, eol: str) -> str:
+              return f"- [ ] **{item['path']}:{item['line']}** - {item['desc']}{eol}"
+
+          original = README.read_text()
+          lines = original.splitlines(keepends=True)
+          title_indices = [i for i, line in enumerate(lines) if line.rstrip('\r\n') == TITLE]
+          if len(title_indices) != 1:
+              raise SystemExit(f'Expected exactly one TODO title, found {len(title_indices)}')
+          title_idx = title_indices[0]
+          section_end = next(
+              i for i in range(title_idx + 1, len(lines))
+              if lines[i].startswith('## ') and not lines[i].startswith('### ')
+          )
+
+          items = []
+          item_indices = []
+          for i in range(title_idx + 1, section_end):
+              body = lines[i].rstrip('\r\n')
+              match = ITEM_RE.match(body)
+              if match:
+                  item_indices.append(i)
+                  eol = lines[i][len(body):]
+                  items.append({
+                      'index': i,
+                      'path': match.group('path'),
+                      'line': int(match.group('line')),
+                      'desc': match.group('desc'),
+                      'eol': eol,
+                  })
+          if not item_indices:
+              raise SystemExit('No README TODO items found')
+          if item_indices != list(range(item_indices[0], item_indices[-1] + 1)):
+              raise SystemExit('README TODO items are not contiguous; refusing to rewrite section layout')
+          first_item, last_item = item_indices[0], item_indices[-1]
+          for i in range(first_item, last_item + 1):
+              if not ITEM_RE.match(lines[i].rstrip('\r\n')) and lines[i].strip():
+                  raise SystemExit(f'Unexpected content inside TODO section at line {i + 1}: {lines[i]!r}')
+
+          old_items = [dict(item) for item in items]
+          old_by_path = collections.defaultdict(list)
+          for item in items:
+              old_by_path[item['path']].append(item)
+
+          main_paths = set(py_files('origin/main'))
+          dev_paths = set(py_files('origin/dev'))
+          changed_paths = set(git('diff', '--name-only', 'origin/main...origin/dev').splitlines())
+          changed_py_paths = sorted(p for p in changed_paths if p.endswith('.py'))
+          print(f'Python files: main={len(main_paths)}, dev={len(dev_paths)}, changed={len(changed_py_paths)}')
+          print('Changed Python files:', ', '.join(changed_py_paths))
+
+          main_todo_counts = {p: len(parse_todos(code_at('origin/main', p) or '')) for p in sorted(main_paths)}
+          dev_todo_counts = {p: len(parse_todos(code_at('origin/dev', p) or '')) for p in sorted(dev_paths)}
+          print(f'TODO markers: main={sum(main_todo_counts.values())}, dev={sum(dev_todo_counts.values())}')
+
+          removed = []
+          added = []
+          updated = []
+          mapped_dev_indices = set()
+
+          for path in changed_py_paths:
+              main_code = code_at('origin/main', path)
+              dev_code = code_at('origin/dev', path)
+              main_records = parse_todos(main_code) if main_code is not None else []
+              dev_records = parse_todos(dev_code) if dev_code is not None else []
+              main_by_line = {record['line']: i for i, record in enumerate(main_records)}
+              baseline = old_by_path.get(path, [])
+
+              matcher = difflib.SequenceMatcher(
+                  a=[r['desc'] for r in main_records],
+                  b=[r['desc'] for r in dev_records],
+                  autojunk=False,
+              )
+              main_to_dev = {}
+              for operation, a_start, a_end, b_start, b_end in matcher.get_opcodes():
+                  if operation == 'equal':
+                      if a_end - a_start != b_end - b_start:
+                          raise SystemExit(f'Unequal equal-block lengths for {path}')
+                      for offset in range(a_end - a_start):
+                          main_to_dev[a_start + offset] = b_start + offset
+                      mapped_dev_indices.update(range(b_start, b_end))
+
+              new_group = []
+              for item in baseline:
+                  main_index = main_by_line.get(item['line'])
+                  if main_index is None:
+                      raise SystemExit(
+                          f'Baseline README entry {path}:{item["line"]} does not match a main-code TODO'
+                      )
+                  dev_index = main_to_dev.get(main_index)
+                  if dev_index is None:
+                      removed.append(dict(item))
+                      continue
+                  dev_record = dev_records[dev_index]
+                  old_line = item['line']
+                  item['line'] = dev_record['line']
+                  # Preserve the existing human-readable README description.
+                  item['desc'] = item['desc']
+                  new_group.append(item)
+                  if old_line != dev_record['line']:
+                      updated.append({**item, 'old_line': old_line, 'new_line': dev_record['line']})
+
+              for dev_index, record in enumerate(dev_records):
+                  if dev_index not in mapped_dev_indices:
+                      new_item = {
+                          'index': None,
+                          'path': path,
+                          'line': record['line'],
+                          'desc': record['desc'],
+                          'eol': baseline[0]['eol'] if baseline else '\n',
+                      }
+                      new_group.append(new_item)
+                      added.append(dict(new_item))
+
+              # For a deleted file, all baseline entries were removed above.
+              new_group.sort(key=lambda item: item['line'])
+              old_by_path[path] = new_group
+
+          # Rebuild the complete item list, preserving the baseline's path grouping.
+          # Sorting by path and line also enforces the requested deterministic order.
+          all_new_items = []
+          for path in sorted(set(old_by_path) | set(new_group if False else [])):
+              all_new_items.extend(old_by_path.get(path, []))
+          # Include any paths that had no baseline entries but have changed code.
+          for path in changed_py_paths:
+              if path not in old_by_path and old_by_path.get(path) is None:
+                  all_new_items.extend(old_by_path.get(path, []))
+          # The loop above intentionally uses old_by_path as the source of truth;
+          # add newly introduced paths that are not yet represented there.
+          for path in changed_py_paths:
+              if path not in {item['path'] for item in all_new_items}:
+                  all_new_items.extend(old_by_path.get(path, []))
+
+          # A simpler and safer final ordering: all retained and new entries.
+          # Rebuild from the per-path mapping, including unchanged paths.
+          all_new_items = []
+          for path in sorted(old_by_path):
+              all_new_items.extend(old_by_path[path])
+          all_new_items.sort(key=lambda item: (item['path'], item['line']))
+
+          # Verify per-file line ordering and that changed-file entries exactly
+          # correspond to dev TODO markers.
+          by_path = collections.defaultdict(list)
+          for item in all_new_items:
+              by_path[item['path']].append(item)
+          for path, group in by_path.items():
+              lines = [item['line'] for item in group]
+              if lines != sorted(lines):
+                  raise SystemExit(f'Non-increasing line numbers within {path}: {lines}')
+
+          for path in changed_py_paths:
+              dev_records = parse_todos(code_at('origin/dev', path) or '')
+              expected = [(r['line'], r['desc']) for r in dev_records]
+              actual = [(item['line'], item['desc']) for item in by_path.get(path, [])]
+              if path in main_paths and path in dev_paths:
+                  # Existing descriptions are deliberately preserved, so compare
+                  # line coverage and ensure no marker is missing or duplicated.
+                  actual_lines = [line for line, _ in actual]
+                  expected_lines = [line for line, _ in expected]
+                  if actual_lines != expected_lines:
+                      raise SystemExit(
+                          f'Changed-file TODO line coverage mismatch for {path}: '
+                          f'README={actual_lines}, dev={expected_lines}'
+                      )
+              elif path not in dev_paths:
+                  if actual:
+                      raise SystemExit(f'Deleted file {path} still has README entries')
+
+          old_keys = [(item['path'], item['line'], item['desc']) for item in old_items]
+          new_keys = [(item['path'], item['line'], item['desc']) for item in all_new_items]
+          print(f'README entries: before={len(old_items)}, after={len(all_new_items)}, '
+                f'removed={len(removed)}, added={len(added)}, line_updated={len(updated)}')
+          for item in removed:
+              print(f'REMOVE {item["path"]}:{item["line"]} - {item["desc"]}')
+          for item in added:
+              print(f'ADD {item["path"]}:{item["line"]} - {item["desc"]}')
+          for item in updated:
+              print(f'LINE {item["path"]}:{item["old_line"]} -> {item["new_line"]}')
+
+          eol = old_items[0]['eol'] if old_items else '\n'
+          rendered_items = [render(item, item.get('eol') or eol) for item in all_new_items]
+          prefix = lines[title_idx + 1:first_item]
+          suffix = lines[last_item + 1:section_end]
+          new_lines = lines[:title_idx + 1] + prefix + rendered_items + suffix + lines[section_end:]
+          new_text = ''.join(new_lines)
+          if new_text.count(TITLE) != 1:
+              raise SystemExit('TODO title was changed or duplicated')
+
+          # Confirm that everything outside the item block is byte-for-byte unchanged.
+          old_prefix = ''.join(lines[:first_item])
+          new_prefix = ''.join(new_lines[:first_item])
+          if old_prefix != new_prefix:
+              raise SystemExit('Unexpected change before the README TODO items')
+          old_suffix = ''.join(lines[last_item + 1:])
+          # Compare suffix by using the original section length adjustment.
+          if not new_text.endswith(''.join(lines[last_item + 1:])):
+              raise SystemExit('Unexpected change after the README TODO items')
+
+          diff = ''.join(difflib.unified_diff(
+              original.splitlines(keepends=True),
+              new_text.splitlines(keepends=True),
+              fromfile='README.md (dev before)',
+              tofile='README.md (reconciled)',
+              n=2,
+          ))
+          print('\n--- README DIFF ---')
+          print(diff)
+          Path('/tmp/README.md.reconciled').write_text(new_text)
+          if os.environ.get('DRY_RUN', 'true').lower() == 'true':
+              print('DRY_RUN=true: README.md was not modified')
+          else:
+              with README.open('w', encoding='utf-8', newline='') as handle:
+                  handle.write(new_text)
+              print('README.md updated')
+          PY
+
+      - name: Commit and push README TODO reconciliation
+        if: ${{ inputs.dry_run == false }}
+        run: |
+          git config user.name 'GitHub Actions'
+          git config user.email 'github-actions@users.noreply.github.com'
+          git add README.md
+          if git diff --cached --quiet; then
+            echo 'No README changes to commit'
+          else
+            git commit -m 'docs: reconcile README TODO list with dev code'
+            git push origin HEAD:dev
+          fi
